@@ -3,34 +3,40 @@ package com.ubm.app
 
 import android.Manifest
 import android.app.Activity
-import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
-import android.media.AudioManager
+import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioManager
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.view.ViewGroup
 
 class MainActivity : Activity() {
 
     private lateinit var audioManager: AudioManager
     private lateinit var status: TextView
+
     private var recorder: AudioRecord? = null
     private var isTesting = false
+    private var worker: Thread? = null
 
+    private val handler = Handler(Looper.getMainLooper())
     private val permissionRequest = 100
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        audioManager =
+            getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -43,160 +49,254 @@ class MainActivity : Activity() {
         }
 
         status = TextView(this).apply {
-            text = "اضغط فحص الأجهزة للبدء"
+            text = "وصّل سماعة البلوتوث ثم ابدأ الفحص"
             textSize = 16f
             setPadding(0, 24, 0, 24)
         }
 
-        val permissionButton = Button(this).apply {
-            text = "السماح بالميكروفون"
-            setOnClickListener {
-                requestPermissions(
-                    arrayOf(Manifest.permission.RECORD_AUDIO),
-                    permissionRequest
-                )
-            }
-        }
-
-        val scanButton = Button(this).apply {
-            text = "فحص أجهزة إدخال الصوت"
-            setOnClickListener {
-                scanInputs()
-            }
-        }
-
-        val testButton = Button(this).apply {
-            text = "اختبار ميكروفون البلوتوث"
-            setOnClickListener {
-                startBluetoothTest()
-            }
-        }
-
-        val stopButton = Button(this).apply {
-            text = "إيقاف الاختبار"
-            setOnClickListener {
-                stopTest()
-            }
+        fun addButton(label: String, action: () -> Unit) {
+            layout.addView(Button(this).apply {
+                text = label
+                setOnClickListener { action() }
+            })
         }
 
         layout.addView(title)
         layout.addView(status)
-        layout.addView(permissionButton)
-        layout.addView(scanButton)
-        layout.addView(testButton)
-        layout.addView(stopButton)
 
-        val scroll = ScrollView(this)
-        scroll.addView(layout)
-        setContentView(scroll)
+        addButton("السماح بالصلاحيات") {
+            requestNeededPermissions()
+        }
+
+        addButton("فحص أجهزة إدخال الصوت") {
+            scanInputs()
+        }
+
+        addButton("اختبار ميكروفون البلوتوث") {
+            startBluetoothTest()
+        }
+
+        addButton("إيقاف الاختبار") {
+            stopTest()
+        }
+
+        setContentView(ScrollView(this).apply {
+            addView(layout)
+        })
     }
 
-    private fun hasPermission(): Boolean {
-        return checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
+    private fun requestNeededPermissions() {
+        val permissions = mutableListOf(
+            Manifest.permission.RECORD_AUDIO
+        )
+
+        if (Build.VERSION.SDK_INT >= 31) {
+            permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+
+        val missing = permissions.filter {
+            checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
+        }
+
+        if (missing.isNotEmpty()) {
+            requestPermissions(missing.toTypedArray(), permissionRequest)
+        } else {
+            status.text = "الصلاحيات متاحة"
+        }
+    }
+
+    private fun hasPermissions(): Boolean {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED) return false
+
+        if (Build.VERSION.SDK_INT >= 31 &&
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+            != PackageManager.PERMISSION_GRANTED) return false
+
+        return true
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(
+            requestCode, permissions, grantResults
+        )
+
+        if (requestCode == permissionRequest) {
+            status.text = if (hasPermissions()) {
+                "تم منح الصلاحيات"
+            } else {
+                "يجب السماح بالميكروفون والبلوتوث"
+            }
+        }
     }
 
     private fun scanInputs() {
-        if (!hasPermission()) {
-            status.text = "اسمح باستخدام الميكروفون أولاً"
+        if (!hasPermissions()) {
+            status.text = "اضغط السماح بالصلاحيات أولاً"
             return
         }
-
-        val devices = audioManager.getDevices(
-            AudioManager.GET_DEVICES_INPUTS
-        )
-
-        val result = StringBuilder("أجهزة إدخال الصوت:\n\n")
-
-        if (devices.isEmpty()) {
-            result.append("لم يتم العثور على أجهزة إدخال")
-        }
-
-        devices.forEach { device ->
-            result.append("الاسم: ${device.productName}\n")
-            result.append("النوع: ${device.type}\n\n")
-        }
-
-        status.text = result.toString()
-    }
-
-    private fun startBluetoothTest() {
-        if (!hasPermission()) {
-            status.text = "اسمح باستخدام الميكروفون أولاً"
-            return
-        }
-
-        if (isTesting) return
 
         try {
             val devices = audioManager.getDevices(
                 AudioManager.GET_DEVICES_INPUTS
             )
 
-            val bluetoothMic = devices.firstOrNull {
+            val result = StringBuilder("أجهزة إدخال الصوت:\n\n")
+
+            devices.forEach {
+                result.append("الاسم: ${it.productName}\n")
+                result.append("النوع: ${it.type}\n\n")
+            }
+
+            status.text = result.toString()
+        } catch (e: Exception) {
+            status.text = "خطأ: ${e.message}"
+        }
+    }
+
+    private fun startBluetoothTest() {
+        if (!hasPermissions()) {
+            status.text = "اسمح بالصلاحيات أولاً"
+            requestNeededPermissions()
+            return
+        }
+
+        if (isTesting) return
+
+        try {
+            stopTest()
+
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+
+            if (Build.VERSION.SDK_INT >= 31) {
+                val communicationDevice =
+                    audioManager.availableCommunicationDevices
+                        .firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                        }
+
+                if (communicationDevice == null) {
+                    audioManager.mode = AudioManager.MODE_NORMAL
+                    status.text =
+                        "لم يظهر جهاز Bluetooth SCO ضمن أجهزة الاتصال"
+                    return
+                }
+
+                val selected =
+                    audioManager.setCommunicationDevice(communicationDevice)
+
+                if (!selected) {
+                    audioManager.mode = AudioManager.MODE_NORMAL
+                    status.text = "تعذر تفعيل مسار البلوتوث"
+                    return
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.startBluetoothSco()
+
+                @Suppress("DEPRECATION")
+                audioManager.isBluetoothScoOn = true
+            }
+
+            status.text = "جارٍ تفعيل مسار ميكروفون البلوتوث..."
+
+            handler.postDelayed({
+                createRecorder()
+            }, 1500)
+
+        } catch (e: Exception) {
+            stopTest()
+            status.text = "خطأ في تفعيل البلوتوث: ${e.message}"
+        }
+    }
+
+    private fun createRecorder() {
+        if (!hasPermissions()) {
+            stopTest()
+            status.text = "الصلاحيات غير متاحة"
+            return
+        }
+
+        try {
+            val bluetoothMic = audioManager.getDevices(
+                AudioManager.GET_DEVICES_INPUTS
+            ).firstOrNull {
                 it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
             }
 
             if (bluetoothMic == null) {
-                status.text = "لم يتم العثور على ميكروفون Bluetooth SCO"
+                stopTest()
+                status.text = "لم يتم العثور على مدخل ميكروفون SCO"
                 return
             }
 
             val sampleRate = 16000
+
             val bufferSize = AudioRecord.getMinBufferSize(
                 sampleRate,
-                android.media.AudioFormat.CHANNEL_IN_MONO,
-                android.media.AudioFormat.ENCODING_PCM_16BIT
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
             )
 
             if (bufferSize <= 0) {
+                stopTest()
                 status.text = "تعذر تحديد حجم مخزن الصوت"
                 return
             }
 
             val audioRecord = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                 sampleRate,
-                android.media.AudioFormat.CHANNEL_IN_MONO,
-                android.media.AudioFormat.ENCODING_PCM_16BIT,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
                 bufferSize * 2
             )
 
             if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
                 audioRecord.release()
-                status.text = "تعذر تشغيل مسجل الصوت"
+                stopTest()
+                status.text = "تعذر إنشاء مسجل الصوت"
                 return
             }
 
-            val preferred = audioRecord.setPreferredDevice(bluetoothMic)
-
-            if (!preferred) {
+            if (!audioRecord.setPreferredDevice(bluetoothMic)) {
                 audioRecord.release()
-                status.text = "تعذر اختيار ميكروفون البلوتوث"
+                stopTest()
+                status.text = "تعذر اختيار ميكروفون السماعة"
                 return
             }
 
             audioRecord.startRecording()
 
+            if (audioRecord.recordingState !=
+                AudioRecord.RECORDSTATE_RECORDING) {
+                audioRecord.release()
+                stopTest()
+                status.text = "لم يبدأ التسجيل"
+                return
+            }
+
             recorder = audioRecord
             isTesting = true
 
             status.text =
-                "بدأ اختبار ميكروفون البلوتوث\n" +
-                "تحدث الآن، ثم اضغط إيقاف الاختبار.\n" +
-                "اختيار الجهاز المفضل لا يضمن أن النظام استخدمه فعلياً."
+                "بدأ الاختبار\nتحدث بالقرب من ميكروفون السماعة"
 
-            Thread {
+            worker = Thread {
                 val buffer = ShortArray(bufferSize)
+
                 while (isTesting) {
                     val count = audioRecord.read(
-                        buffer,
-                        0,
-                        buffer.size
+                        buffer, 0, buffer.size
                     )
 
                     if (count > 0) {
                         var peak = 0
+
                         for (i in 0 until count) {
                             val value = kotlin.math.abs(
                                 buffer[i].toInt()
@@ -208,17 +308,19 @@ class MainActivity : Activity() {
                             if (isTesting) {
                                 status.text =
                                     "اختبار ميكروفون البلوتوث\n" +
-                                    "مستوى الصوت: $peak"
+                                    "مستوى الصوت: $peak\n" +
+                                    "تحدث الآن بالقرب من السماعة"
                             }
                         }
                     }
                 }
-            }.start()
+            }.apply {
+                start()
+            }
 
-        } catch (e: SecurityException) {
-            status.text = "لا توجد صلاحية كافية للبلوتوث أو الميكروفون"
         } catch (e: Exception) {
-            status.text = "حدث خطأ: ${e.message}"
+            stopTest()
+            status.text = "خطأ أثناء التسجيل: ${e.message}"
         }
     }
 
@@ -227,15 +329,35 @@ class MainActivity : Activity() {
 
         try {
             recorder?.stop()
+        } catch (_: Exception) {
+        }
+
+        try {
             recorder?.release()
         } catch (_: Exception) {
         }
 
         recorder = null
-        status.text = "تم إيقاف الاختبار"
+        worker = null
+
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                audioManager.clearCommunicationDevice()
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.stopBluetoothSco()
+
+                @Suppress("DEPRECATION")
+                audioManager.isBluetoothScoOn = false
+            }
+
+            audioManager.mode = AudioManager.MODE_NORMAL
+        } catch (_: Exception) {
+        }
     }
 
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
         stopTest()
         super.onDestroy()
     }
